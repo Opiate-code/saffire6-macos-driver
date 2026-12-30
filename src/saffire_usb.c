@@ -1,16 +1,13 @@
 /*
  * Focusrite Saffire 6 USB (USB 1.1, VID 0x1235 PID 0x0010)
- * Native macOS IOKit USB Isochronous Audio Engine
+ * Native macOS IOKit USB Isochronous Audio Engine (v0.2.0)
  *
- * Protocol notes (verified against Linux ALSA sound/usb/quirks-table.h & quirks.c):
- *  - Interface 0 (Vendor-specific 0xFF), Alt Setting 1:
- *      * EP 0x01 OUT (Isoc): 4 channels interleaved, S24_3LE (12 bytes/frame), max 588 B
- *      * EP 0x82 IN  (Isoc): 2 channels interleaved, S24_3LE ( 6 bytes/frame), max 294 B
- *  - Sample rate selection: UAC1 SET_CUR (bmRequestType=0x22, bRequest=0x01, wValue=0x0100)
- *    with 3-byte little-endian rate sent to endpoint 0x01 and 0x82, followed by PLL lock delay.
- *  - USB 1.1 framing (1 ms per frame):
- *      * 48000 Hz: 48 frames per 1 ms USB frame (576 B OUT / 288 B IN)
- *      * 44100 Hz: 44 frames x 9 + 45 frames x 1 per 10 ms (441 frames / 10 ms)
+ * Features:
+ *  - Native IOKit IOUSBDeviceInterface320 / IOUSBInterfaceInterface300 (zero external deps)
+ *  - Full-duplex 24-bit S24_3LE streaming (4ch OUT on EP 0x01, 2ch IN on EP 0x82)
+ *  - Supports 44.1 kHz & 48 kHz with UAC1 SET_CUR + PLL lock settle delay
+ *  - Adaptive ring-buffer clock drift compensator for glitch-free multi-hour sessions
+ *  - Proper handling of macOS IOUSBFamily short IN packets (kIOReturnUnderrun)
  */
 
 #include "saffire_usb.h"
@@ -30,7 +27,7 @@
 #include <unistd.h>
 
 /* Isochronous scheduling tuning */
-#define NUM_ISOCH_XFERS      6   /* Number of concurrent in-flight transfers per direction */
+#define NUM_ISOCH_XFERS      6   /* Concurrent in-flight transfers per direction */
 #define FRAMES_PER_XFER      8   /* 8 ms per transfer (8 USB 1.1 full-speed frames) */
 #define MAX_OUT_PKT_BYTES    588 /* 49 frames * 12 bytes */
 #define MAX_IN_PKT_BYTES     294 /* 49 frames * 6 bytes */
@@ -40,6 +37,11 @@
  * 32768 floats / 2 ch = 16384 frames (~341 ms @ 48 kHz) */
 #define OUT_RB_SAMPLES       65536
 #define IN_RB_SAMPLES        32768
+
+/* Adaptive drift control parameters */
+#define TARGET_OUT_FILL_MS   20  /* Sweet spot latency/stability cushion (~20 ms) */
+#define DRIFT_DEADBAND_FRM   128 /* Allow +/-128 frames jitter before nudging */
+#define DRIFT_CHECK_PERIOD   64  /* Evaluate drift once every 64 ms */
 
 typedef struct SaffireIsochXfer {
     SaffireUSBDevice *dev;
@@ -62,7 +64,11 @@ struct SaffireUSBDevice {
     uint16_t in_max_pkt;
 
     uint32_t sample_rate;
-    uint32_t sr_phase; /* accumulator for 44.1 kHz fractional framing (0..9) */
+    uint32_t sr_phase;       /* 0..9 accumulator for 44.1 kHz framing */
+    uint32_t target_fill_frames;
+    double   ema_out_fill;   /* Smoothed TX ring buffer fill (frames) */
+    uint32_t drift_tick;     /* Counter (in ms) between drift checks */
+    int32_t  pending_nudge;  /* -1, 0, or +1 frame adjustment for next ms */
 
     UInt64   next_out_frame;
     UInt64   next_in_frame;
@@ -86,6 +92,7 @@ struct SaffireUSBDevice {
     _Atomic uint64_t  in_packets_received;
     _Atomic uint64_t  in_overruns;
     _Atomic uint64_t  in_usb_errors;
+    _Atomic int32_t   drift_adjust_ppm;
 
     float             in_peak[SAFFIRE6_IN_CHANNELS];
     float             out_peak[SAFFIRE6_OUT_CHANNELS];
@@ -106,7 +113,6 @@ static inline void float_to_s24le(float sample, uint8_t dst[3]) {
 
 static inline float s24le_to_float(const uint8_t src[3]) {
     int32_t v = (int32_t)src[0] | ((int32_t)src[1] << 8) | ((int32_t)src[2] << 16);
-    /* Sign-extend 24-bit value to 32-bit */
     if (v & 0x800000) {
         v |= ~0xFFFFFF;
     }
@@ -114,13 +120,52 @@ static inline float s24le_to_float(const uint8_t src[3]) {
 }
 
 static inline uint32_t next_frame_count_for_ms(SaffireUSBDevice *dev) {
+    uint32_t base;
     if (dev->sample_rate == SAFFIRE6_SR_48000) {
-        return 48;
+        base = 48;
+    } else {
+        /* 44100 Hz = 44.1 samples/ms -> 9 frames of 44 + 1 frame of 45 */
+        base = (dev->sr_phase == 9) ? 45 : 44;
+        dev->sr_phase = (dev->sr_phase + 1) % 10;
     }
-    /* 44100 Hz = 44.1 samples/ms -> 9 frames of 44 + 1 frame of 45 */
-    uint32_t n = (dev->sr_phase == 9) ? 45 : 44;
-    dev->sr_phase = (dev->sr_phase + 1) % 10;
-    return n;
+
+    /* Apply gentle ±1 sample clock-drift nudge (max 1 sample per 64 ms = ±325 ppm) */
+    if (dev->pending_nudge != 0) {
+        int32_t adjusted = (int32_t)base + dev->pending_nudge;
+        uint32_t max_frames = dev->out_max_pkt / SAFFIRE6_OUT_FRAME_BYTES;
+        if (adjusted >= 40 && (uint32_t)adjusted <= max_frames) {
+            base = (uint32_t)adjusted;
+        }
+        dev->pending_nudge = 0;
+    }
+    return base;
+}
+
+static void update_drift_controller(SaffireUSBDevice *dev) {
+    uint32_t fill_frames = saffire_rb_available_read(&dev->out_rb) / SAFFIRE6_OUT_CHANNELS;
+    /* Smooth EMA so Core Audio's block-size sawtooth does not trigger false nudges */
+    dev->ema_out_fill = 0.94 * dev->ema_out_fill + 0.06 * (double)fill_frames;
+
+    dev->drift_tick += FRAMES_PER_XFER;
+    if (dev->drift_tick < DRIFT_CHECK_PERIOD) {
+        return;
+    }
+    dev->drift_tick = 0;
+
+    double error = dev->ema_out_fill - (double)dev->target_fill_frames;
+    if (error > (double)DRIFT_DEADBAND_FRM) {
+        /* Buffer slowly growing (host clock slightly faster than USB) -> consume 1 extra frame */
+        dev->pending_nudge = +1;
+        int32_t ppm = (int32_t)((1000000.0) / ((double)dev->sample_rate * (DRIFT_CHECK_PERIOD / 1000.0)));
+        atomic_store_explicit(&dev->drift_adjust_ppm, ppm, memory_order_relaxed);
+    } else if (error < -(double)DRIFT_DEADBAND_FRM && fill_frames > 0) {
+        /* Buffer slowly draining (host clock slightly slower than USB) -> consume 1 fewer frame */
+        dev->pending_nudge = -1;
+        int32_t ppm = -(int32_t)((1000000.0) / ((double)dev->sample_rate * (DRIFT_CHECK_PERIOD / 1000.0)));
+        atomic_store_explicit(&dev->drift_adjust_ppm, ppm, memory_order_relaxed);
+    } else {
+        atomic_store_explicit(&dev->drift_adjust_ppm, 0, memory_order_relaxed);
+    }
 }
 
 /* ---------------- IOKit Discovery Helpers ---------------- */
@@ -140,7 +185,6 @@ static io_service_t find_saffire_usb_service(void) {
     CFRelease(cf_vid);
     CFRelease(cf_pid);
 
-    /* IOServiceGetMatchingService consumes one reference to matching */
     return IOServiceGetMatchingService(kIOMainPortDefault, matching);
 }
 
@@ -164,7 +208,7 @@ static IOUSBDeviceInterface320 **create_usb_device_interface(io_service_t servic
     return dev_intf;
 }
 
-static IOUSBInterfaceInterface300 **find_audio_interface(IOUSBDeviceInterface320 **usb_dev, uint8_t target_intf_num) {
+static IOUSBInterfaceInterface300 **find_usb_interface(IOUSBDeviceInterface320 **usb_dev, uint8_t target_intf_num) {
     IOUSBFindInterfaceRequest req;
     req.bInterfaceClass    = kIOUSBFindInterfaceDontCare;
     req.bInterfaceSubClass = kIOUSBFindInterfaceDontCare;
@@ -252,11 +296,11 @@ static int discover_isoc_pipes(SaffireUSBDevice *dev) {
         }
         if (transfer_type == kUSBIsoc && direction == kUSBOut && dev->out_pipe_ref == 0) {
             dev->out_pipe_ref = pipe;
-            dev->out_ep_addr  = number; /* OUT addr = number */
+            dev->out_ep_addr  = number;
             dev->out_max_pkt  = max_pkt;
         } else if (transfer_type == kUSBIsoc && direction == kUSBIn && dev->in_pipe_ref == 0) {
             dev->in_pipe_ref = pipe;
-            dev->in_ep_addr  = (uint8_t)(0x80 | number); /* IN addr = 0x80 | number */
+            dev->in_ep_addr  = (uint8_t)(0x80 | number);
             dev->in_max_pkt  = max_pkt;
         }
     }
@@ -286,6 +330,7 @@ static void out_isoch_callback(void *refcon, IOReturn result, void *arg0) {
         return;
     }
 
+    update_drift_controller(dev);
     submit_out_xfer(xfer);
 }
 
@@ -347,7 +392,6 @@ static void submit_out_xfer(SaffireIsochXfer *xfer) {
     } else {
         xfer->in_flight = false;
         atomic_fetch_add_explicit(&dev->out_usb_errors, 1, memory_order_relaxed);
-        /* Resync bus frame number on stall/late frame */
         AbsoluteTime at_time;
         UInt64 cur_frame = 0;
         if ((*dev->usb_intf)->GetBusFrameNumber(dev->usb_intf, &cur_frame, &at_time) == kIOReturnSuccess) {
@@ -453,7 +497,6 @@ static void submit_in_xfer(SaffireIsochXfer *xfer) {
 static void *usb_io_thread_main(void *arg) {
     SaffireUSBDevice *dev = (SaffireUSBDevice *)arg;
 
-    /* Raise thread scheduling priority for smooth USB isochronous completion handling */
     struct sched_param sp;
     memset(&sp, 0, sizeof(sp));
     sp.sched_priority = sched_get_priority_max(SCHED_FIFO);
@@ -468,7 +511,6 @@ static void *usb_io_thread_main(void *arg) {
     pthread_cond_signal(&dev->rl_cond);
     pthread_mutex_unlock(&dev->rl_mutex);
 
-    /* Query current USB bus frame number and kick off initial transfers slightly ahead */
     AbsoluteTime at_time;
     UInt64 cur_frame = 0;
     IOReturn ret = (*dev->usb_intf)->GetBusFrameNumber(dev->usb_intf, &cur_frame, &at_time);
@@ -506,7 +548,6 @@ int saffire_usb_probe(void) {
     if (svc == IO_OBJECT_NULL) {
         fprintf(stderr, "[probe] No se encontró Focusrite Saffire 6 USB 1.1 (VID 0x%04x, PID 0x%04x).\n",
                 SAFFIRE6_VID, SAFFIRE6_PID_USB11);
-        fprintf(stderr, "[probe] Verifica si tu interfaz es USB 2.0 (PID distinto) o si está desconectada.\n");
         return -1;
     }
 
@@ -533,60 +574,58 @@ int saffire_usb_probe(void) {
     printf("  VID: 0x%04x  PID: 0x%04x  Release: 0x%04x\n", vid, pid, rel);
     printf("  Velocidad: %s  Configuraciones: %u\n", speed_str, num_cfgs);
 
-    IOReturn ret = (*usb_dev)->USBDeviceOpen(usb_dev);
-    if (ret != kIOReturnSuccess) {
-        printf("  Aviso: USBDeviceOpen retornó 0x%08x (puede estar abierta por otro proceso o sin permisos).\n", ret);
-    } else {
-        IOUSBConfigurationDescriptorPtr cfg_desc = NULL;
-        if ((*usb_dev)->GetConfigurationDescriptorPtr(usb_dev, 0, &cfg_desc) == kIOReturnSuccess && cfg_desc) {
-            (*usb_dev)->SetConfiguration(usb_dev, cfg_desc->bConfigurationValue);
+    /* Probe Audio Interface 0 */
+    IOUSBInterfaceInterface300 **intf0 = find_usb_interface(usb_dev, SAFFIRE6_AUDIO_INTERFACE);
+    if (intf0) {
+        IOReturn ret = (*intf0)->USBInterfaceOpen(intf0);
+        if (ret == kIOReturnSuccess) {
+            ret = (*intf0)->SetAlternateInterface(intf0, SAFFIRE6_ALT_STREAMING);
+            printf("  [Audio] Interface 0 Alt 1: 0x%08x (%s)\n", ret, ret == kIOReturnSuccess ? "OK" : "ERROR");
+            UInt8 num_eps = 0;
+            (*intf0)->GetNumEndpoints(intf0, &num_eps);
+            for (UInt8 p = 1; p <= num_eps; p++) {
+                UInt8 dir = 0, num = 0, type = 0, interval = 0;
+                UInt16 max_pkt = 0;
+                if ((*intf0)->GetPipeProperties(intf0, p, &dir, &num, &type, &max_pkt, &interval) == kIOReturnSuccess) {
+                    uint8_t ep_addr = (dir == kUSBIn) ? (uint8_t)(0x80 | num) : num;
+                    printf("    Pipe %u: EP 0x%02x (%s, ISOCH) maxPacket=%u B\n",
+                           p, ep_addr, dir == kUSBIn ? "IN" : "OUT", max_pkt);
+                }
+            }
+            int sr_ret = set_endpoint_sample_rate(intf0, SAFFIRE6_EP_OUT_ADDR, SAFFIRE6_SR_48000);
+            printf("    SET_CUR 48000 Hz: 0x%08x (%s)\n", sr_ret, sr_ret == 0 ? "OK" : "ERROR");
+            (*intf0)->SetAlternateInterface(intf0, SAFFIRE6_ALT_IDLE);
+            (*intf0)->USBInterfaceClose(intf0);
+        } else {
+            printf("  [Audio] Interface 0 ocupada (0x%08x — probablemente activa en Core Audio)\n", ret);
         }
-        (*usb_dev)->USBDeviceClose(usb_dev);
+        (*intf0)->Release(intf0);
     }
 
-    IOUSBInterfaceInterface300 **intf = find_audio_interface(usb_dev, SAFFIRE6_AUDIO_INTERFACE);
-    if (!intf) {
-        fprintf(stderr, "  No se encontró la interfaz USB %d.\n", SAFFIRE6_AUDIO_INTERFACE);
-        (*usb_dev)->Release(usb_dev);
-        return -3;
-    }
-
-    ret = (*intf)->USBInterfaceOpen(intf);
-    if (ret != kIOReturnSuccess) {
-        fprintf(stderr, "  Error abriendo interfaz 0: 0x%08x\n", ret);
-        (*intf)->Release(intf);
-        (*usb_dev)->Release(usb_dev);
-        return -4;
-    }
-
-    ret = (*intf)->SetAlternateInterface(intf, SAFFIRE6_ALT_STREAMING);
-    printf("  SetAlternateInterface(0, 1): 0x%08x (%s)\n",
-           ret, ret == kIOReturnSuccess ? "OK" : "ERROR");
-
-    UInt8 num_eps = 0;
-    (*intf)->GetNumEndpoints(intf, &num_eps);
-    printf("  Endpoints en Interface 0 Alt 1 (%u encontrados):\n", num_eps);
-    for (UInt8 p = 1; p <= num_eps; p++) {
-        UInt8 dir = 0, num = 0, type = 0, interval = 0;
-        UInt16 max_pkt = 0;
-        if ((*intf)->GetPipeProperties(intf, p, &dir, &num, &type, &max_pkt, &interval) == kIOReturnSuccess) {
-            const char *dir_s  = (dir == kUSBOut) ? "OUT" : (dir == kUSBIn) ? "IN" : "OTHER";
-            const char *type_s = (type == kUSBIsoc) ? "ISOCH" :
-                                 (type == kUSBBulk) ? "BULK" :
-                                 (type == kUSBInterrupt) ? "INT" : "CTRL";
-            uint8_t ep_addr = (dir == kUSBIn) ? (uint8_t)(0x80 | num) : num;
-            printf("    Pipe %u: EP 0x%02x (%s, %s) maxPacket=%u bytes, interval=%u\n",
-                   p, ep_addr, dir_s, type_s, max_pkt, interval);
+    /* Probe MIDI Interface 1 */
+    IOUSBInterfaceInterface300 **intf1 = find_usb_interface(usb_dev, SAFFIRE6_MIDI_INTERFACE);
+    if (intf1) {
+        IOReturn ret = (*intf1)->USBInterfaceOpen(intf1);
+        if (ret == kIOReturnSuccess) {
+            UInt8 num_eps = 0;
+            (*intf1)->GetNumEndpoints(intf1, &num_eps);
+            printf("  [MIDI]  Interface 1 (%u endpoints):\n", num_eps);
+            for (UInt8 p = 1; p <= num_eps; p++) {
+                UInt8 dir = 0, num = 0, type = 0, interval = 0;
+                UInt16 max_pkt = 0;
+                if ((*intf1)->GetPipeProperties(intf1, p, &dir, &num, &type, &max_pkt, &interval) == kIOReturnSuccess) {
+                    uint8_t ep_addr = (dir == kUSBIn) ? (uint8_t)(0x80 | num) : num;
+                    printf("    Pipe %u: EP 0x%02x (%s, INT) maxPacket=%u B\n",
+                           p, ep_addr, dir == kUSBIn ? "IN" : "OUT", max_pkt);
+                }
+            }
+            (*intf1)->USBInterfaceClose(intf1);
+        } else {
+            printf("  [MIDI]  Interface 1 ocupada (0x%08x — probablemente activa en Saffire 6 Control)\n", ret);
         }
+        (*intf1)->Release(intf1);
     }
 
-    int sr_ret = set_endpoint_sample_rate(intf, SAFFIRE6_EP_OUT_ADDR, SAFFIRE6_SR_48000);
-    printf("  Prueba SET_CUR 48000 Hz en EP 0x01: 0x%08x (%s)\n",
-           sr_ret, sr_ret == 0 ? "OK" : "AVISO/ERROR");
-
-    (*intf)->SetAlternateInterface(intf, SAFFIRE6_ALT_IDLE);
-    (*intf)->USBInterfaceClose(intf);
-    (*intf)->Release(intf);
     (*usb_dev)->Release(usb_dev);
     return 0;
 }
@@ -607,7 +646,6 @@ SaffireUSBDevice *saffire_usb_open(int *out_err) {
         return NULL;
     }
 
-    /* Ensure configuration 1 is active */
     if ((*usb_dev)->USBDeviceOpen(usb_dev) == kIOReturnSuccess) {
         UInt8 cur_cfg = 0;
         (*usb_dev)->GetConfiguration(usb_dev, &cur_cfg);
@@ -620,7 +658,7 @@ SaffireUSBDevice *saffire_usb_open(int *out_err) {
         (*usb_dev)->USBDeviceClose(usb_dev);
     }
 
-    IOUSBInterfaceInterface300 **usb_intf = find_audio_interface(usb_dev, SAFFIRE6_AUDIO_INTERFACE);
+    IOUSBInterfaceInterface300 **usb_intf = find_usb_interface(usb_dev, SAFFIRE6_AUDIO_INTERFACE);
     if (!usb_intf) {
         (*usb_dev)->Release(usb_dev);
         if (out_err) *out_err = kIOReturnNotFound;
@@ -694,7 +732,6 @@ int saffire_usb_start(SaffireUSBDevice *dev, uint32_t sample_rate) {
         saffire_usb_stop(dev);
     }
 
-    /* Activate streaming alternate setting 1 (matches Linux snd_usb_novation_boot_quirk) */
     IOReturn ret = (*dev->usb_intf)->SetAlternateInterface(dev->usb_intf, SAFFIRE6_ALT_STREAMING);
     if (ret != kIOReturnSuccess) {
         return (int)ret;
@@ -706,19 +743,22 @@ int saffire_usb_start(SaffireUSBDevice *dev, uint32_t sample_rate) {
         return err;
     }
 
-    /* Program sample rate on both OUT and IN endpoints and allow internal PLL to lock */
     set_endpoint_sample_rate(dev->usb_intf, dev->out_ep_addr, sample_rate);
     set_endpoint_sample_rate(dev->usb_intf, dev->in_ep_addr,  sample_rate);
     usleep(300000); /* 300 ms PLL settle time */
 
     dev->sample_rate = sample_rate;
     dev->sr_phase = 0;
+    dev->target_fill_frames = (sample_rate / 1000) * TARGET_OUT_FILL_MS;
+    dev->ema_out_fill = (double)dev->target_fill_frames;
+    dev->drift_tick = 0;
+    dev->pending_nudge = 0;
 
     saffire_rb_reset(&dev->out_rb);
     saffire_rb_reset(&dev->in_rb);
 
-    /* Pre-fill ~16 ms of silence in output ring buffer to absorb initial Core Audio jitter */
-    uint32_t prefill_frames = (sample_rate / 1000) * 16;
+    /* Pre-fill target_fill_frames (~20 ms) of silence */
+    uint32_t prefill_frames = dev->target_fill_frames;
     float zeros[256 * SAFFIRE6_OUT_CHANNELS];
     memset(zeros, 0, sizeof(zeros));
     while (prefill_frames > 0) {
@@ -733,6 +773,7 @@ int saffire_usb_start(SaffireUSBDevice *dev, uint32_t sample_rate) {
     atomic_store_explicit(&dev->in_packets_received, 0, memory_order_relaxed);
     atomic_store_explicit(&dev->in_overruns, 0, memory_order_relaxed);
     atomic_store_explicit(&dev->in_usb_errors, 0, memory_order_relaxed);
+    atomic_store_explicit(&dev->drift_adjust_ppm, 0, memory_order_relaxed);
     saffire_usb_reset_peaks(dev);
 
     dev->rl_ready = false;
@@ -827,6 +868,9 @@ void saffire_usb_get_stats(SaffireUSBDevice *dev, SaffireUSBStats *stats) {
     stats->in_packets_received = atomic_load_explicit(&dev->in_packets_received, memory_order_relaxed);
     stats->in_overruns         = atomic_load_explicit(&dev->in_overruns, memory_order_relaxed);
     stats->in_usb_errors       = atomic_load_explicit(&dev->in_usb_errors, memory_order_relaxed);
+    stats->out_rb_fill_frames  = saffire_rb_available_read(&dev->out_rb) / SAFFIRE6_OUT_CHANNELS;
+    stats->in_rb_fill_frames   = saffire_rb_available_read(&dev->in_rb) / SAFFIRE6_IN_CHANNELS;
+    stats->drift_adjust_ppm    = atomic_load_explicit(&dev->drift_adjust_ppm, memory_order_relaxed);
     memcpy(stats->in_peak,  dev->in_peak,  sizeof(stats->in_peak));
     memcpy(stats->out_peak, dev->out_peak, sizeof(stats->out_peak));
 }

@@ -1,4 +1,4 @@
-name: Build & Package macOS Universal Driver
+name: Build & Package macOS Universal Studio Suite
 
 on:
   push:
@@ -17,17 +17,19 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Build Universal Binary & Installers
+      - name: Build Universal Binaries & Installers
         run: |
           make all
           make pkg
           lipo -info build/Saffire6USB.driver/Contents/MacOS/Saffire6USB
+          lipo -info "build/Saffire 6 Control.app/Contents/MacOS/Saffire6Control"
           codesign --verify --deep --strict --verbose=2 build/Saffire6USB.driver
+          codesign --verify --deep --strict --verbose=2 "build/Saffire 6 Control.app"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: saffire6-macos-universal-installers
+          name: saffire6-studio-suite-macos-universal
           path: dist/*
 
       - name: Publish GitHub Release on version tag

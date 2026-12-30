@@ -1,24 +1,29 @@
-Focusrite Saffire 6 USB (1.1) — Driver para macOS (Universal: Intel + Apple Silicon)
-====================================================================================
+Focusrite Saffire 6 USB (1.1) — Studio Suite v0.2.0 (macOS Universal: Intel + Apple Silicon)
+============================================================================================
 
-Compatibilidad:
-- Interfaz: Focusrite Saffire 6 USB versión USB 1.1 (números de serie que empiezan por "SU", VID 0x1235 / PID 0x0010).
-- Sistema: macOS 12 Monterey, 13 Ventura, 14 Sonoma, 15 Sequoia o superior (Intel x86_64 y Apple Silicon M1/M2/M3/M4).
-- Audio: 4 salidas + 2 entradas en 24-bit, 44.1 kHz y 48 kHz. Sin kexts ni cambios de firmware.
+Qué incluye esta Suite:
+1. Saffire6USB.driver (/Library/Audio/Plug-Ins/HAL/)
+   - Audio 24-bit Full-Duplex (4 salidas + 2 entradas, 44.1 kHz y 48 kHz)
+   - USB Hot-Plug real (conectar y desconectar en caliente)
+   - Compensación adaptativa de reloj (sesiones largas sin clics ni drift)
+   - Nombres de canales pro para DAWs (Main Out 1-2, Cue/HP Out 3-4, Mic/Inst In 1-2)
+   - Motor DSP en tiempo real con ajustes persistentes
+
+2. Saffire 6 Control.app (/Applications/) — App en la barra de menú (S6)
+   - Puente CoreMIDI nativo para los puertos 5-pin DIN MIDI IN y MIDI OUT traseros
+   - Medidores de pico IN/OUT y telemetría USB en vivo
+   - Cambio rápido de frecuencia (44.1 kHz / 48 kHz) y dispositivo predeterminado en 1 clic
+   - Ruteo de salidas: Espejo 1-2 -> 3-4 | 4 canales independientes (DAW/DJ) | Mono Check
+   - Modos de entrada: Estéreo | Mic Mono Ch 1 -> L+R (Zoom/Discord/OBS) | Mic Mono Ch 2 | Suma Mono
+   - DSP en vivo: Filtro Pasa-Altos 80 Hz (Low-Cut), Invertir Fase Ch 2 (Ø), Limitador Soft-Clip, Boost +0..+18 dB
+   - Opción para iniciar automáticamente al encender la Mac
 
 Cómo instalar:
-1. Haz doble clic en "Saffire6USB-Driver-0.1.0-macOS-Universal.pkg".
-   - NOTA IMPORTANTE DE SEGURIDAD (Gatekeeper):
-     Como este es un driver comunitario sin firma pagada de Apple Developer, macOS puede mostrar
-     un aviso diciendo que "no puede verificar el desarrollador".
-     Para abrirlo:
-       * Haz CLIC DERECHO (o Control + clic) sobre el archivo .pkg y elige "Abrir" -> "Abrir".
-       * En macOS 15 Sequoia, si el botón "Abrir" no aparece, ve a:
-         Ajustes del Sistema -> Privacidad y Seguridad -> desplázate abajo y haz clic en "Abrir de todos modos".
-2. Sigue los pasos del instalador (te pedirá tu contraseña de macOS).
-3. Al finalizar, abre Ajustes del Sistema -> Sonido (o Configuración de Audio MIDI)
-   y selecciona "Focusrite Saffire 6 USB".
-4. En la interfaz física, asegúrate de que la perilla "Mixer" esté girada hacia "Playback".
+1. Haz clic derecho sobre "Saffire6USB-StudioSuite-0.2.0-macOS-Universal.pkg" -> "Abrir".
+   - En macOS 15 Sequoia, si Gatekeeper bloquea la apertura, ve a:
+     Ajustes del Sistema -> Privacidad y Seguridad -> desplázate abajo -> "Abrir de todos modos".
+2. Sigue el instalador. Al finalizar aparecerá el ícono "S6" en tu barra de menú superior.
+3. Gira la perilla física "Mixer" de la interfaz hacia "Playback".
 
 Cómo desinstalar:
 - Haz doble clic en "Desinstalar-Saffire6USB.command" (o clic derecho -> Abrir).

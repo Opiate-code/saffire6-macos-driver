@@ -1,22 +1,28 @@
 /*
- * Focusrite Saffire 6 USB (USB 1.1) Core Audio HAL AudioServerPlugIn
+ * Focusrite Saffire 6 USB (USB 1.1) Core Audio HAL AudioServerPlugIn (v0.2.0)
  *
- * Exposes the Saffire 6 USB 1.1 as a native macOS Core Audio device:
- *  - Input:  2 channels (Mic/Line/Inst 1-2), 24-bit over USB (Float32 HAL stream)
- *  - Output: 4 channels (Main 1-2 + Cue/Headphones 3-4), 24-bit over USB (Float32 HAL stream)
- *  - Sample Rates: 44100 Hz and 48000 Hz
- *  - Controls: Master Output Volume & Master Output Mute
- *
- * Real-time safety:
- *  - DoIOOperation and GetZeroTimeStamp never allocate memory, lock mutexes, or perform USB syscalls.
- *  - All USB isochronous I/O happens asynchronously on the dedicated IOKit CFRunLoop thread
- *    inside saffire_usb.c via lock-free SPSC ring buffers.
+ * Studio features:
+ *  - True USB Hot-Plug detection via IOKit IONotificationPort (auto-appear / disappear)
+ *  - Full-duplex 24-bit over USB (2ch Input + 4ch Output), 44.1 kHz & 48 kHz
+ *  - Pro DAW channel names (Main Out 1-2, Cue/HP Out 3-4, Mic/Inst In 1-2)
+ *  - Real-time safe lock-free Studio DSP chain:
+ *      * Output Routing: Discrete 4ch | Mirror 1-2 -> 3-4 | Mono Check (L+R)
+ *      * Output Soft-Clip Safety Limiter (transparent tanh knee above -1.5 dBFS)
+ *      * Input Routing: Stereo | Mic Mono Ch1 -> L+R | Mic Mono Ch2 -> L+R | Sum Mono
+ *      * Input 80 Hz 2nd-order Butterworth High-Pass Filter (Low-Cut)
+ *      * Input Ch2 Phase Invert (Polarity flip)
+ *      * Input Digital Gain Trim (0 .. +18 dB)
+ *  - Live Telemetry & Peak Meters via Core Audio custom properties (for Saffire 6 Control.app)
+ *  - Persistent settings via Core Audio host storage (survives reboots)
  */
 
+#include "saffire_protocol.h"
 #include "saffire_usb.h"
 
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
+#include <IOKit/usb/IOUSBLib.h>
 #include <mach/mach_time.h>
 #include <os/log.h>
 
@@ -32,8 +38,8 @@
 #define kSaffire6_FactoryUUID_Str "8B4E3C12-9F2A-4D7E-A6B1-3C8F52E09D41"
 
 #define kDevice_Name              "Focusrite Saffire 6 USB"
-#define kDevice_Manufacturer      "Focusrite (Community Driver)"
-#define kDevice_UID               "com.community.saffire6usb.device"
+#define kDevice_Manufacturer      "Focusrite (Community Studio Driver)"
+#define kDevice_UID               SAFFIRE_DEVICE_UID
 #define kDevice_ModelUID          "com.community.saffire6usb.model"
 
 /* Core Audio Object IDs */
@@ -56,6 +62,12 @@ enum {
 #define kVolume_MinDB              (-60.0f)
 #define kVolume_MaxDB              (0.0f)
 
+/* 2nd-order Butterworth High-Pass Biquad (per input channel) */
+typedef struct {
+    float b0, b1, b2, a1, a2;
+    float z1, z2;
+} BiquadHPF;
+
 /* Driver singleton state */
 static os_log_t                       g_log = NULL;
 static AudioServerPlugInHostRef       g_host = NULL;
@@ -63,6 +75,7 @@ static pthread_mutex_t                g_state_mutex = PTHREAD_MUTEX_INITIALIZER;
 static UInt32                         g_plugin_ref_count = 0;
 
 static SaffireUSBDevice              *g_usb_dev = NULL;
+static _Atomic bool                   g_usb_connected = false;
 static Float64                        g_sample_rate = 48000.0;
 static UInt32                         g_io_running_count = 0;
 static _Atomic bool                   g_io_active = false;
@@ -74,9 +87,86 @@ static UInt64                         g_timestamp_seed = 1;
 static bool                           g_input_stream_active = true;
 static bool                           g_output_stream_active = true;
 
+/* Master volume / mute */
 static _Atomic float                  g_volume_scalar = 1.0f;
 static _Atomic bool                   g_mute = false;
 static _Atomic float                  g_output_gain_linear = 1.0f;
+
+/* Studio DSP settings (lock-free atomics read on real-time audio thread) */
+static _Atomic uint32_t               g_routing_mode = SAFFIRE_OUT_MIRROR_12_34;
+static _Atomic uint32_t               g_input_mode   = SAFFIRE_IN_STEREO;
+static _Atomic uint32_t               g_input_hpf_en = 0;
+static _Atomic uint32_t               g_input_phase2 = 0;
+static _Atomic uint32_t               g_output_lim   = 1;
+static _Atomic float                  g_input_gain_db = 0.0f;
+static _Atomic float                  g_input_gain_lin = 1.0f;
+
+/* Biquad HPF state (accessed only on real-time ReadInput audio thread after config) */
+static BiquadHPF                      g_hpf[SAFFIRE6_IN_CHANNELS];
+
+/* Post-DSP peak meters (read/reset from telemetry query) */
+static _Atomic float                  g_rt_in_peak[SAFFIRE6_IN_CHANNELS];
+static _Atomic float                  g_rt_out_peak[SAFFIRE6_OUT_CHANNELS];
+
+/* Hot-plug watcher thread */
+static pthread_t                      g_hotplug_thread;
+static bool                           g_hotplug_started = false;
+
+/* ---------------- DSP & Settings Helpers ---------------- */
+
+static void compute_hpf_80hz(Float64 sample_rate) {
+    /* 2nd-order Butterworth HPF @ 80 Hz (Q = 1/sqrt(2)) */
+    double fc = 80.0;
+    double w0 = 2.0 * M_PI * fc / sample_rate;
+    double cosw0 = cos(w0);
+    double sinw0 = sin(w0);
+    double alpha = sinw0 / (2.0 * 0.7071067811865476);
+
+    double a0 = 1.0 + alpha;
+    float b0 = (float)(((1.0 + cosw0) * 0.5) / a0);
+    float b1 = (float)(-(1.0 + cosw0) / a0);
+    float b2 = (float)(((1.0 + cosw0) * 0.5) / a0);
+    float a1 = (float)((-2.0 * cosw0) / a0);
+    float a2 = (float)((1.0 - alpha) / a0);
+
+    for (int ch = 0; ch < SAFFIRE6_IN_CHANNELS; ch++) {
+        g_hpf[ch].b0 = b0;
+        g_hpf[ch].b1 = b1;
+        g_hpf[ch].b2 = b2;
+        g_hpf[ch].a1 = a1;
+        g_hpf[ch].a2 = a2;
+        g_hpf[ch].z1 = 0.0f;
+        g_hpf[ch].z2 = 0.0f;
+    }
+}
+
+static inline float process_biquad(BiquadHPF *f, float x) {
+    /* Transposed Direct Form II */
+    float y = f->b0 * x + f->z1;
+    f->z1 = f->b1 * x - f->a1 * y + f->z2;
+    f->z2 = f->b2 * x - f->a2 * y;
+    return y;
+}
+
+static inline float soft_limit_sample(float x) {
+    /* Transparent soft-clip above 0.84 (-1.5 dBFS), asymptotic ceiling at 1.0 */
+    const float thresh = 0.84f;
+    const float headroom = 0.16f;
+    float a = fabsf(x);
+    if (a <= thresh) {
+        return x;
+    }
+    float excess = (a - thresh) / headroom;
+    float limited = thresh + headroom * tanhf(excess);
+    return (x >= 0.0f) ? limited : -limited;
+}
+
+static inline void atomic_update_peak(_Atomic float *dst, float val) {
+    float cur = atomic_load_explicit(dst, memory_order_relaxed);
+    while (val > cur && !atomic_compare_exchange_weak_explicit(
+                            dst, &cur, val, memory_order_relaxed, memory_order_relaxed)) {
+    }
+}
 
 static void update_linear_gain(void) {
     bool muted = atomic_load_explicit(&g_mute, memory_order_relaxed);
@@ -94,11 +184,166 @@ static void update_linear_gain(void) {
     atomic_store_explicit(&g_output_gain_linear, lin, memory_order_release);
 }
 
+static void update_input_gain_linear(void) {
+    float db = atomic_load_explicit(&g_input_gain_db, memory_order_relaxed);
+    float lin = powf(10.0f, db / 20.0f);
+    atomic_store_explicit(&g_input_gain_lin, lin, memory_order_release);
+}
+
 static void update_host_ticks_per_frame(Float64 sample_rate) {
     struct mach_timebase_info tb;
     mach_timebase_info(&tb);
     Float64 ticks_per_sec = 1e9 * (Float64)tb.denom / (Float64)tb.numer;
     g_host_ticks_per_frame = ticks_per_sec / sample_rate;
+}
+
+static void save_u32_pref(CFStringRef key, uint32_t value) {
+    if (!g_host) return;
+    SInt32 v = (SInt32)value;
+    CFNumberRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &v);
+    if (num) {
+        g_host->WriteToStorage(g_host, key, num);
+        CFRelease(num);
+    }
+}
+
+static uint32_t load_u32_pref(CFStringRef key, uint32_t fallback) {
+    if (!g_host) return fallback;
+    CFPropertyListRef pl = NULL;
+    if (g_host->CopyFromStorage(g_host, key, &pl) == kAudioHardwareNoError && pl) {
+        SInt32 v = (SInt32)fallback;
+        if (CFGetTypeID(pl) == CFNumberGetTypeID()) {
+            CFNumberGetValue((CFNumberRef)pl, kCFNumberSInt32Type, &v);
+        }
+        CFRelease(pl);
+        return (uint32_t)v;
+    }
+    return fallback;
+}
+
+static void load_persistent_settings(void) {
+    uint32_t rt = load_u32_pref(CFSTR("saffire_routing_mode"), SAFFIRE_OUT_MIRROR_12_34);
+    if (rt <= SAFFIRE_OUT_MONO_CHECK) atomic_store(&g_routing_mode, rt);
+
+    uint32_t im = load_u32_pref(CFSTR("saffire_input_mode"), SAFFIRE_IN_STEREO);
+    if (im <= SAFFIRE_IN_SUM_MONO) atomic_store(&g_input_mode, im);
+
+    atomic_store(&g_input_hpf_en, load_u32_pref(CFSTR("saffire_input_hpf"), 0) ? 1 : 0);
+    atomic_store(&g_input_phase2, load_u32_pref(CFSTR("saffire_input_phase2"), 0) ? 1 : 0);
+    atomic_store(&g_output_lim,   load_u32_pref(CFSTR("saffire_output_lim"), 1) ? 1 : 0);
+
+    uint32_t ig_tenths = load_u32_pref(CFSTR("saffire_input_gain_tenths"), 0);
+    if (ig_tenths <= 180) {
+        atomic_store(&g_input_gain_db, (float)ig_tenths / 10.0f);
+        update_input_gain_linear();
+    }
+}
+
+/* ---------------- USB Hot-Plug Watcher ---------------- */
+
+static void notify_device_list_changed(void) {
+    if (!g_host) return;
+    AudioObjectPropertyAddress addrs[2] = {
+        { kAudioPlugInPropertyDeviceList,   kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
+        { kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain }
+    };
+    g_host->PropertiesChanged(g_host, kObjectID_PlugIn, 2, addrs);
+}
+
+static void on_hotplug_matched(void *refcon, io_iterator_t iter) {
+    (void)refcon;
+    bool found = false;
+    io_service_t svc;
+    while ((svc = IOIteratorNext(iter)) != IO_OBJECT_NULL) {
+        found = true;
+        IOObjectRelease(svc);
+    }
+    if (found) {
+        bool was = atomic_exchange_explicit(&g_usb_connected, true, memory_order_acq_rel);
+        if (!was) {
+            if (g_log) os_log_info(g_log, "Saffire 6 USB connected (hot-plug)");
+            notify_device_list_changed();
+        }
+    }
+}
+
+static void on_hotplug_terminated(void *refcon, io_iterator_t iter) {
+    (void)refcon;
+    bool removed = false;
+    io_service_t svc;
+    while ((svc = IOIteratorNext(iter)) != IO_OBJECT_NULL) {
+        removed = true;
+        IOObjectRelease(svc);
+    }
+    if (removed) {
+        bool was = atomic_exchange_explicit(&g_usb_connected, false, memory_order_acq_rel);
+        if (was) {
+            if (g_log) os_log_info(g_log, "Saffire 6 USB disconnected (hot-plug)");
+            pthread_mutex_lock(&g_state_mutex);
+            atomic_store_explicit(&g_io_active, false, memory_order_release);
+            if (g_usb_dev) {
+                saffire_usb_close(g_usb_dev);
+                g_usb_dev = NULL;
+            }
+            g_io_running_count = 0;
+            pthread_mutex_unlock(&g_state_mutex);
+
+            if (g_host) {
+                AudioObjectPropertyAddress alive = {
+                    kAudioDevicePropertyDeviceIsAlive,
+                    kAudioObjectPropertyScopeGlobal,
+                    kAudioObjectPropertyElementMain
+                };
+                g_host->PropertiesChanged(g_host, kObjectID_Device, 1, &alive);
+            }
+            notify_device_list_changed();
+        }
+    }
+}
+
+static CFMutableDictionaryRef make_hotplug_matching_dict(void) {
+    CFMutableDictionaryRef matching = IOServiceMatching(kIOUSBDeviceClassName);
+    if (!matching) return NULL;
+    SInt32 vid = SAFFIRE6_VID, pid = SAFFIRE6_PID_USB11;
+    CFNumberRef v = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &vid);
+    CFNumberRef p = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pid);
+    CFDictionarySetValue(matching, CFSTR(kUSBVendorID), v);
+    CFDictionarySetValue(matching, CFSTR(kUSBProductID), p);
+    CFRelease(v);
+    CFRelease(p);
+    return matching;
+}
+
+static void *hotplug_thread_main(void *arg) {
+    (void)arg;
+    IONotificationPortRef port = IONotificationPortCreate(kIOMainPortDefault);
+    if (!port) return NULL;
+
+    CFRunLoopRef rl = CFRunLoopGetCurrent();
+    CFRunLoopAddSource(rl, IONotificationPortGetRunLoopSource(port), kCFRunLoopDefaultMode);
+
+    io_iterator_t match_iter = IO_OBJECT_NULL;
+    io_iterator_t term_iter  = IO_OBJECT_NULL;
+
+    CFMutableDictionaryRef m1 = make_hotplug_matching_dict();
+    CFMutableDictionaryRef m2 = make_hotplug_matching_dict();
+
+    if (m1 && IOServiceAddMatchingNotification(port, kIOMatchedNotification,
+                                               m1, on_hotplug_matched, NULL, &match_iter) == kIOReturnSuccess) {
+        on_hotplug_matched(NULL, match_iter);
+    }
+    if (m2 && IOServiceAddMatchingNotification(port, kIOTerminatedNotification,
+                                               m2, on_hotplug_terminated, NULL, &term_iter) == kIOReturnSuccess) {
+        io_service_t dummy;
+        while ((dummy = IOIteratorNext(term_iter)) != IO_OBJECT_NULL) IOObjectRelease(dummy);
+    }
+
+    CFRunLoopRun();
+
+    if (match_iter) IOObjectRelease(match_iter);
+    if (term_iter)  IOObjectRelease(term_iter);
+    IONotificationPortDestroy(port);
+    return NULL;
 }
 
 static AudioStreamBasicDescription make_stream_asbd(Float64 sample_rate, UInt32 channels) {
@@ -130,9 +375,7 @@ static AudioServerPlugInDriverInterface *g_driver_interface_ptr = &g_driver_inte
 /* ---------------- IUnknown / Lifecycle ---------------- */
 
 static HRESULT Saffire_QueryInterface(void *inDriver, REFIID inUUID, LPVOID *outInterface) {
-    if (!outInterface) {
-        return E_POINTER;
-    }
+    if (!outInterface) return E_POINTER;
 
     CFUUIDRef req_uuid = CFUUIDCreateFromUUIDBytes(NULL, inUUID);
     if (CFEqual(req_uuid, IUnknownUUID) || CFEqual(req_uuid, kAudioServerPlugInDriverInterfaceUUID)) {
@@ -173,9 +416,22 @@ static OSStatus Saffire_Initialize(AudioServerPlugInDriverRef inDriver, AudioSer
     }
     g_host = inHost;
     update_host_ticks_per_frame(g_sample_rate);
+    compute_hpf_80hz(g_sample_rate);
     update_linear_gain();
-    os_log_info(g_log, "Saffire 6 USB HAL plugin initialized (USB present: %{public}s)",
-                saffire_usb_is_present() ? "yes" : "no");
+    load_persistent_settings();
+
+    bool present = saffire_usb_is_present();
+    atomic_store_explicit(&g_usb_connected, present, memory_order_release);
+
+    if (!g_hotplug_started) {
+        if (pthread_create(&g_hotplug_thread, NULL, hotplug_thread_main, NULL) == 0) {
+            pthread_detach(g_hotplug_thread);
+            g_hotplug_started = true;
+        }
+    }
+
+    os_log_info(g_log, "Saffire 6 USB HAL v0.2.0 initialized (USB present: %{public}s)",
+                present ? "yes" : "no");
     pthread_mutex_unlock(&g_state_mutex);
     return kAudioHardwareNoError;
 }
@@ -220,6 +476,7 @@ static OSStatus Saffire_PerformDeviceConfigurationChange(AudioServerPlugInDriver
     if (inChangeAction == SAFFIRE6_SR_44100 || inChangeAction == SAFFIRE6_SR_48000) {
         g_sample_rate = (Float64)inChangeAction;
         update_host_ticks_per_frame(g_sample_rate);
+        compute_hpf_80hz(g_sample_rate);
         g_timestamp_seed++;
         os_log_info(g_log, "Changed Saffire 6 sample rate to %.0f Hz", g_sample_rate);
 
@@ -269,6 +526,7 @@ static Boolean has_property_device(const AudioObjectPropertyAddress *addr) {
         case kAudioObjectPropertyName:
         case kAudioObjectPropertyManufacturer:
         case kAudioObjectPropertyOwnedObjects:
+        case kAudioObjectPropertyElementName:
         case kAudioDevicePropertyDeviceUID:
         case kAudioDevicePropertyModelUID:
         case kAudioDevicePropertyTransportType:
@@ -288,6 +546,14 @@ static Boolean has_property_device(const AudioObjectPropertyAddress *addr) {
         case kAudioDevicePropertyPreferredChannelsForStereo:
         case kAudioDevicePropertyPreferredChannelLayout:
         case kAudioDevicePropertyZeroTimeStampPeriod:
+        /* Custom Studio Control properties */
+        case kSaffireProp_RoutingMode:
+        case kSaffireProp_InputMode:
+        case kSaffireProp_InputHPF:
+        case kSaffireProp_InputPhaseInv2:
+        case kSaffireProp_OutputLimiter:
+        case kSaffireProp_InputGainDB:
+        case kSaffireProp_Telemetry:
             return true;
         default:
             return false;
@@ -376,8 +642,20 @@ static OSStatus Saffire_IsPropertySettable(AudioServerPlugInDriverRef inDriver,
     if (!inAddress || !outIsSettable) return kAudioHardwareIllegalOperationError;
     *outIsSettable = false;
 
-    if (inObjectID == kObjectID_Device && inAddress->mSelector == kAudioDevicePropertyNominalSampleRate) {
-        *outIsSettable = true;
+    if (inObjectID == kObjectID_Device) {
+        switch (inAddress->mSelector) {
+            case kAudioDevicePropertyNominalSampleRate:
+            case kSaffireProp_RoutingMode:
+            case kSaffireProp_InputMode:
+            case kSaffireProp_InputHPF:
+            case kSaffireProp_InputPhaseInv2:
+            case kSaffireProp_OutputLimiter:
+            case kSaffireProp_InputGainDB:
+                *outIsSettable = true;
+                break;
+            default:
+                break;
+        }
     } else if (inObjectID == kObjectID_Stream_Input || inObjectID == kObjectID_Stream_Output) {
         if (inAddress->mSelector == kAudioStreamPropertyIsActive ||
             inAddress->mSelector == kAudioStreamPropertyVirtualFormat ||
@@ -416,7 +694,10 @@ static OSStatus Saffire_GetPropertyDataSize(AudioServerPlugInDriverRef inDriver,
                 case kAudioObjectPropertyManufacturer:
                 case kAudioPlugInPropertyResourceBundle:*outDataSize = sizeof(CFStringRef); return kAudioHardwareNoError;
                 case kAudioObjectPropertyOwnedObjects:
-                case kAudioPlugInPropertyDeviceList:    *outDataSize = sizeof(AudioObjectID); return kAudioHardwareNoError;
+                case kAudioPlugInPropertyDeviceList:
+                    *outDataSize = atomic_load_explicit(&g_usb_connected, memory_order_acquire)
+                                       ? sizeof(AudioObjectID) : 0;
+                    return kAudioHardwareNoError;
                 case kAudioPlugInPropertyTranslateUIDToDevice: *outDataSize = sizeof(AudioObjectID); return kAudioHardwareNoError;
                 default: return kAudioHardwareUnknownPropertyError;
             }
@@ -428,6 +709,7 @@ static OSStatus Saffire_GetPropertyDataSize(AudioServerPlugInDriverRef inDriver,
                 case kAudioObjectPropertyOwner:         *outDataSize = sizeof(AudioObjectID); return kAudioHardwareNoError;
                 case kAudioObjectPropertyName:
                 case kAudioObjectPropertyManufacturer:
+                case kAudioObjectPropertyElementName:
                 case kAudioDevicePropertyDeviceUID:
                 case kAudioDevicePropertyModelUID:      *outDataSize = sizeof(CFStringRef); return kAudioHardwareNoError;
                 case kAudioDevicePropertyTransportType:
@@ -440,7 +722,13 @@ static OSStatus Saffire_GetPropertyDataSize(AudioServerPlugInDriverRef inDriver,
                 case kAudioDevicePropertySafetyOffset:
                 case kAudioDevicePropertyIsHidden:
                 case kAudioDevicePropertyZeroTimeStampPeriod:
-                                                        *outDataSize = sizeof(UInt32); return kAudioHardwareNoError;
+                case kSaffireProp_RoutingMode:
+                case kSaffireProp_InputMode:
+                case kSaffireProp_InputHPF:
+                case kSaffireProp_InputPhaseInv2:
+                case kSaffireProp_OutputLimiter:        *outDataSize = sizeof(UInt32); return kAudioHardwareNoError;
+                case kSaffireProp_InputGainDB:          *outDataSize = sizeof(Float32); return kAudioHardwareNoError;
+                case kSaffireProp_Telemetry:            *outDataSize = sizeof(SaffireTelemetry); return kAudioHardwareNoError;
                 case kAudioDevicePropertyRelatedDevices:*outDataSize = sizeof(AudioObjectID); return kAudioHardwareNoError;
                 case kAudioDevicePropertyNominalSampleRate: *outDataSize = sizeof(Float64); return kAudioHardwareNoError;
                 case kAudioDevicePropertyAvailableNominalSampleRates:
@@ -534,6 +822,25 @@ static OSStatus Saffire_GetPropertyDataSize(AudioServerPlugInDriverRef inDriver,
     }
 }
 
+static CFStringRef channel_element_name(AudioObjectPropertyScope scope, AudioObjectPropertyElement elem) {
+    if (scope == kAudioObjectPropertyScopeInput) {
+        switch (elem) {
+            case 1: return CFSTR("Mic / Inst In 1");
+            case 2: return CFSTR("Mic / Inst In 2");
+            default: return CFSTR("Saffire 6 Input");
+        }
+    } else if (scope == kAudioObjectPropertyScopeOutput) {
+        switch (elem) {
+            case 1: return CFSTR("Main Out 1 (L)");
+            case 2: return CFSTR("Main Out 2 (R)");
+            case 3: return CFSTR("Cue / HP Out 3 (L)");
+            case 4: return CFSTR("Cue / HP Out 4 (R)");
+            default: return CFSTR("Saffire 6 Output");
+        }
+    }
+    return CFSTR(kDevice_Name);
+}
+
 static OSStatus Saffire_GetPropertyData(AudioServerPlugInDriverRef inDriver,
                                         AudioObjectID inObjectID,
                                         pid_t inClientProcessID,
@@ -550,39 +857,38 @@ static OSStatus Saffire_GetPropertyData(AudioServerPlugInDriverRef inDriver,
         case kObjectID_PlugIn:
             switch (inAddress->mSelector) {
                 case kAudioObjectPropertyBaseClass:
-                    if (inDataSize < sizeof(AudioClassID)) return kAudioHardwareBadPropertySizeError;
                     *(AudioClassID *)outData = kAudioObjectClassID;
                     *outDataSize = sizeof(AudioClassID);
                     return kAudioHardwareNoError;
                 case kAudioObjectPropertyClass:
-                    if (inDataSize < sizeof(AudioClassID)) return kAudioHardwareBadPropertySizeError;
                     *(AudioClassID *)outData = kAudioPlugInClassID;
                     *outDataSize = sizeof(AudioClassID);
                     return kAudioHardwareNoError;
                 case kAudioObjectPropertyOwner:
-                    if (inDataSize < sizeof(AudioObjectID)) return kAudioHardwareBadPropertySizeError;
                     *(AudioObjectID *)outData = kAudioObjectUnknown;
                     *outDataSize = sizeof(AudioObjectID);
                     return kAudioHardwareNoError;
                 case kAudioObjectPropertyManufacturer:
-                    if (inDataSize < sizeof(CFStringRef)) return kAudioHardwareBadPropertySizeError;
                     *(CFStringRef *)outData = CFSTR(kDevice_Manufacturer);
                     *outDataSize = sizeof(CFStringRef);
                     return kAudioHardwareNoError;
                 case kAudioPlugInPropertyResourceBundle:
-                    if (inDataSize < sizeof(CFStringRef)) return kAudioHardwareBadPropertySizeError;
                     *(CFStringRef *)outData = CFSTR("");
                     *outDataSize = sizeof(CFStringRef);
                     return kAudioHardwareNoError;
                 case kAudioObjectPropertyOwnedObjects:
                 case kAudioPlugInPropertyDeviceList:
-                    if (inDataSize < sizeof(AudioObjectID)) { *outDataSize = 0; return kAudioHardwareNoError; }
+                    if (!atomic_load_explicit(&g_usb_connected, memory_order_acquire) ||
+                        inDataSize < sizeof(AudioObjectID)) {
+                        *outDataSize = 0;
+                        return kAudioHardwareNoError;
+                    }
                     *(AudioObjectID *)outData = kObjectID_Device;
                     *outDataSize = sizeof(AudioObjectID);
                     return kAudioHardwareNoError;
                 case kAudioPlugInPropertyTranslateUIDToDevice:
-                    if (inDataSize < sizeof(AudioObjectID)) return kAudioHardwareBadPropertySizeError;
-                    if (inQualifierDataSize == sizeof(CFStringRef) && inQualifierData &&
+                    if (atomic_load_explicit(&g_usb_connected, memory_order_acquire) &&
+                        inQualifierDataSize == sizeof(CFStringRef) && inQualifierData &&
                         CFEqual(*(const CFStringRef *)inQualifierData, CFSTR(kDevice_UID))) {
                         *(AudioObjectID *)outData = kObjectID_Device;
                     } else {
@@ -616,6 +922,10 @@ static OSStatus Saffire_GetPropertyData(AudioServerPlugInDriverRef inDriver,
                     *(CFStringRef *)outData = CFSTR(kDevice_Manufacturer);
                     *outDataSize = sizeof(CFStringRef);
                     return kAudioHardwareNoError;
+                case kAudioObjectPropertyElementName:
+                    *(CFStringRef *)outData = channel_element_name(inAddress->mScope, inAddress->mElement);
+                    *outDataSize = sizeof(CFStringRef);
+                    return kAudioHardwareNoError;
                 case kAudioDevicePropertyDeviceUID:
                     *(CFStringRef *)outData = CFSTR(kDevice_UID);
                     *outDataSize = sizeof(CFStringRef);
@@ -637,7 +947,7 @@ static OSStatus Saffire_GetPropertyData(AudioServerPlugInDriverRef inDriver,
                     *outDataSize = sizeof(UInt32);
                     return kAudioHardwareNoError;
                 case kAudioDevicePropertyDeviceIsAlive:
-                    *(UInt32 *)outData = 1;
+                    *(UInt32 *)outData = atomic_load_explicit(&g_usb_connected, memory_order_acquire) ? 1 : 0;
                     *outDataSize = sizeof(UInt32);
                     return kAudioHardwareNoError;
                 case kAudioDevicePropertyDeviceIsRunning:
@@ -673,10 +983,7 @@ static OSStatus Saffire_GetPropertyData(AudioServerPlugInDriverRef inDriver,
                     *outDataSize = sizeof(Float64);
                     return kAudioHardwareNoError;
                 case kAudioDevicePropertyAvailableNominalSampleRates: {
-                    AudioValueRange ranges[2] = {
-                        { 44100.0, 44100.0 },
-                        { 48000.0, 48000.0 }
-                    };
+                    AudioValueRange ranges[2] = { { 44100.0, 44100.0 }, { 48000.0, 48000.0 } };
                     UInt32 copy = (inDataSize < sizeof(ranges)) ? inDataSize : (UInt32)sizeof(ranges);
                     memcpy(outData, ranges, copy);
                     *outDataSize = copy;
@@ -753,6 +1060,69 @@ static OSStatus Saffire_GetPropertyData(AudioServerPlugInDriverRef inDriver,
                     *outDataSize = count * sizeof(AudioObjectID);
                     return kAudioHardwareNoError;
                 }
+
+                /* ---- Custom Studio Control Properties ---- */
+                case kSaffireProp_RoutingMode:
+                    *(UInt32 *)outData = atomic_load_explicit(&g_routing_mode, memory_order_relaxed);
+                    *outDataSize = sizeof(UInt32);
+                    return kAudioHardwareNoError;
+                case kSaffireProp_InputMode:
+                    *(UInt32 *)outData = atomic_load_explicit(&g_input_mode, memory_order_relaxed);
+                    *outDataSize = sizeof(UInt32);
+                    return kAudioHardwareNoError;
+                case kSaffireProp_InputHPF:
+                    *(UInt32 *)outData = atomic_load_explicit(&g_input_hpf_en, memory_order_relaxed);
+                    *outDataSize = sizeof(UInt32);
+                    return kAudioHardwareNoError;
+                case kSaffireProp_InputPhaseInv2:
+                    *(UInt32 *)outData = atomic_load_explicit(&g_input_phase2, memory_order_relaxed);
+                    *outDataSize = sizeof(UInt32);
+                    return kAudioHardwareNoError;
+                case kSaffireProp_OutputLimiter:
+                    *(UInt32 *)outData = atomic_load_explicit(&g_output_lim, memory_order_relaxed);
+                    *outDataSize = sizeof(UInt32);
+                    return kAudioHardwareNoError;
+                case kSaffireProp_InputGainDB:
+                    *(Float32 *)outData = atomic_load_explicit(&g_input_gain_db, memory_order_relaxed);
+                    *outDataSize = sizeof(Float32);
+                    return kAudioHardwareNoError;
+                case kSaffireProp_Telemetry: {
+                    if (inDataSize < sizeof(SaffireTelemetry)) return kAudioHardwareBadPropertySizeError;
+                    SaffireTelemetry tel;
+                    memset(&tel, 0, sizeof(tel));
+                    tel.version = SAFFIRE_TELEMETRY_VERSION;
+                    tel.usb_connected = atomic_load_explicit(&g_usb_connected, memory_order_acquire) ? 1 : 0;
+                    tel.io_running    = atomic_load_explicit(&g_io_active, memory_order_acquire) ? 1 : 0;
+
+                    pthread_mutex_lock(&g_state_mutex);
+                    tel.sample_rate = (uint32_t)g_sample_rate;
+                    if (g_usb_dev) {
+                        SaffireUSBStats st;
+                        saffire_usb_get_stats(g_usb_dev, &st);
+                        saffire_usb_reset_peaks(g_usb_dev);
+                        tel.out_rb_fill_frames  = st.out_rb_fill_frames;
+                        tel.in_rb_fill_frames   = st.in_rb_fill_frames;
+                        tel.drift_adjust_ppm    = st.drift_adjust_ppm;
+                        tel.out_packets_sent    = st.out_packets_sent;
+                        tel.in_packets_received = st.in_packets_received;
+                        tel.out_underruns       = st.out_underruns;
+                        tel.in_overruns         = st.in_overruns;
+                        tel.usb_errors          = st.out_usb_errors + st.in_usb_errors;
+                        for (int i = 0; i < SAFFIRE6_IN_CHANNELS; i++) {
+                            float rt = atomic_exchange_explicit(&g_rt_in_peak[i], 0.0f, memory_order_relaxed);
+                            tel.in_peak[i] = (rt > st.in_peak[i]) ? rt : st.in_peak[i];
+                        }
+                        for (int i = 0; i < SAFFIRE6_OUT_CHANNELS; i++) {
+                            float rt = atomic_exchange_explicit(&g_rt_out_peak[i], 0.0f, memory_order_relaxed);
+                            tel.out_peak[i] = (rt > st.out_peak[i]) ? rt : st.out_peak[i];
+                        }
+                    }
+                    pthread_mutex_unlock(&g_state_mutex);
+
+                    memcpy(outData, &tel, sizeof(tel));
+                    *outDataSize = sizeof(SaffireTelemetry);
+                    return kAudioHardwareNoError;
+                }
                 default:
                     return kAudioHardwareUnknownPropertyError;
             }
@@ -775,7 +1145,7 @@ static OSStatus Saffire_GetPropertyData(AudioServerPlugInDriverRef inDriver,
                     *outDataSize = sizeof(AudioObjectID);
                     return kAudioHardwareNoError;
                 case kAudioObjectPropertyName:
-                    *(CFStringRef *)outData = is_input ? CFSTR("Saffire 6 Input 1-2") : CFSTR("Saffire 6 Output 1-4");
+                    *(CFStringRef *)outData = is_input ? CFSTR("Mic / Inst Input 1-2") : CFSTR("Main & Cue Output 1-4");
                     *outDataSize = sizeof(CFStringRef);
                     return kAudioHardwareNoError;
                 case kAudioStreamPropertyIsActive:
@@ -785,7 +1155,7 @@ static OSStatus Saffire_GetPropertyData(AudioServerPlugInDriverRef inDriver,
                     *outDataSize = sizeof(UInt32);
                     return kAudioHardwareNoError;
                 case kAudioStreamPropertyDirection:
-                    *(UInt32 *)outData = is_input ? 1 : 0; /* 1 = Input, 0 = Output */
+                    *(UInt32 *)outData = is_input ? 1 : 0;
                     *outDataSize = sizeof(UInt32);
                     return kAudioHardwareNoError;
                 case kAudioStreamPropertyTerminalType:
@@ -933,18 +1303,69 @@ static OSStatus Saffire_SetPropertyData(AudioServerPlugInDriverRef inDriver,
     (void)inClientProcessID; (void)inQualifierDataSize; (void)inQualifierData;
     if (!inAddress || !inData) return kAudioHardwareIllegalOperationError;
 
-    if (inObjectID == kObjectID_Device && inAddress->mSelector == kAudioDevicePropertyNominalSampleRate) {
-        if (inDataSize != sizeof(Float64)) return kAudioHardwareBadPropertySizeError;
-        Float64 new_sr = *(const Float64 *)inData;
-        if (new_sr != 44100.0 && new_sr != 48000.0) {
-            return kAudioDeviceUnsupportedFormatError;
+    if (inObjectID == kObjectID_Device) {
+        switch (inAddress->mSelector) {
+            case kAudioDevicePropertyNominalSampleRate: {
+                if (inDataSize != sizeof(Float64)) return kAudioHardwareBadPropertySizeError;
+                Float64 new_sr = *(const Float64 *)inData;
+                if (new_sr != 44100.0 && new_sr != 48000.0) return kAudioDeviceUnsupportedFormatError;
+                if (g_host) {
+                    g_host->RequestDeviceConfigurationChange(g_host, kObjectID_Device, (UInt64)new_sr, NULL);
+                } else {
+                    Saffire_PerformDeviceConfigurationChange(inDriver, kObjectID_Device, (UInt64)new_sr, NULL);
+                }
+                return kAudioHardwareNoError;
+            }
+            case kSaffireProp_RoutingMode: {
+                if (inDataSize != sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
+                UInt32 v = *(const UInt32 *)inData;
+                if (v > SAFFIRE_OUT_MONO_CHECK) return kAudioHardwareIllegalOperationError;
+                atomic_store_explicit(&g_routing_mode, v, memory_order_release);
+                save_u32_pref(CFSTR("saffire_routing_mode"), v);
+                return kAudioHardwareNoError;
+            }
+            case kSaffireProp_InputMode: {
+                if (inDataSize != sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
+                UInt32 v = *(const UInt32 *)inData;
+                if (v > SAFFIRE_IN_SUM_MONO) return kAudioHardwareIllegalOperationError;
+                atomic_store_explicit(&g_input_mode, v, memory_order_release);
+                save_u32_pref(CFSTR("saffire_input_mode"), v);
+                return kAudioHardwareNoError;
+            }
+            case kSaffireProp_InputHPF: {
+                if (inDataSize != sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
+                UInt32 v = (*(const UInt32 *)inData) ? 1 : 0;
+                atomic_store_explicit(&g_input_hpf_en, v, memory_order_release);
+                save_u32_pref(CFSTR("saffire_input_hpf"), v);
+                return kAudioHardwareNoError;
+            }
+            case kSaffireProp_InputPhaseInv2: {
+                if (inDataSize != sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
+                UInt32 v = (*(const UInt32 *)inData) ? 1 : 0;
+                atomic_store_explicit(&g_input_phase2, v, memory_order_release);
+                save_u32_pref(CFSTR("saffire_input_phase2"), v);
+                return kAudioHardwareNoError;
+            }
+            case kSaffireProp_OutputLimiter: {
+                if (inDataSize != sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
+                UInt32 v = (*(const UInt32 *)inData) ? 1 : 0;
+                atomic_store_explicit(&g_output_lim, v, memory_order_release);
+                save_u32_pref(CFSTR("saffire_output_lim"), v);
+                return kAudioHardwareNoError;
+            }
+            case kSaffireProp_InputGainDB: {
+                if (inDataSize != sizeof(Float32)) return kAudioHardwareBadPropertySizeError;
+                float db = *(const Float32 *)inData;
+                if (db < 0.0f) db = 0.0f;
+                if (db > 18.0f) db = 18.0f;
+                atomic_store_explicit(&g_input_gain_db, db, memory_order_relaxed);
+                update_input_gain_linear();
+                save_u32_pref(CFSTR("saffire_input_gain_tenths"), (uint32_t)lrintf(db * 10.0f));
+                return kAudioHardwareNoError;
+            }
+            default:
+                break;
         }
-        if (g_host) {
-            g_host->RequestDeviceConfigurationChange(g_host, kObjectID_Device, (UInt64)new_sr, NULL);
-        } else {
-            Saffire_PerformDeviceConfigurationChange(inDriver, kObjectID_Device, (UInt64)new_sr, NULL);
-        }
-        return kAudioHardwareNoError;
     }
 
     if (inObjectID == kObjectID_Stream_Input || inObjectID == kObjectID_Stream_Output) {
@@ -1011,9 +1432,7 @@ static OSStatus Saffire_StartIO(AudioServerPlugInDriverRef inDriver,
                                 AudioObjectID inDeviceObjectID,
                                 UInt32 inClientID) {
     (void)inDriver; (void)inClientID;
-    if (inDeviceObjectID != kObjectID_Device) {
-        return kAudioHardwareBadObjectError;
-    }
+    if (inDeviceObjectID != kObjectID_Device) return kAudioHardwareBadObjectError;
 
     pthread_mutex_lock(&g_state_mutex);
     if (g_io_running_count == 0) {
@@ -1021,12 +1440,13 @@ static OSStatus Saffire_StartIO(AudioServerPlugInDriverRef inDriver,
         if (!g_usb_dev) {
             g_usb_dev = saffire_usb_open(&err);
             if (!g_usb_dev) {
-                os_log_error(g_log, "saffire_usb_open failed: 0x%x (check connection or coreaudiod USB sandbox)", err);
+                os_log_error(g_log, "saffire_usb_open failed: 0x%x", err);
                 pthread_mutex_unlock(&g_state_mutex);
                 return kAudioHardwareNotRunningError;
             }
         }
 
+        compute_hpf_80hz(g_sample_rate);
         err = saffire_usb_start(g_usb_dev, (uint32_t)g_sample_rate);
         if (err != 0) {
             os_log_error(g_log, "saffire_usb_start failed at %.0f Hz: 0x%x", g_sample_rate, err);
@@ -1050,9 +1470,7 @@ static OSStatus Saffire_StopIO(AudioServerPlugInDriverRef inDriver,
                                AudioObjectID inDeviceObjectID,
                                UInt32 inClientID) {
     (void)inDriver; (void)inClientID;
-    if (inDeviceObjectID != kObjectID_Device) {
-        return kAudioHardwareBadObjectError;
-    }
+    if (inDeviceObjectID != kObjectID_Device) return kAudioHardwareBadObjectError;
 
     pthread_mutex_lock(&g_state_mutex);
     if (g_io_running_count > 0) {
@@ -1077,9 +1495,7 @@ static OSStatus Saffire_GetZeroTimeStamp(AudioServerPlugInDriverRef inDriver,
                                          UInt64 *outHostTime,
                                          UInt64 *outSeed) {
     (void)inDriver; (void)inClientID;
-    if (inDeviceObjectID != kObjectID_Device) {
-        return kAudioHardwareBadObjectError;
-    }
+    if (inDeviceObjectID != kObjectID_Device) return kAudioHardwareBadObjectError;
 
     UInt64 now = mach_absolute_time();
     Float64 ticks_per_cycle = g_host_ticks_per_frame * (Float64)kRingBufferFrameSize;
@@ -1099,9 +1515,7 @@ static OSStatus Saffire_WillDoIOOperation(AudioServerPlugInDriverRef inDriver,
                                           Boolean *outWillDo,
                                           Boolean *outWillDoInPlace) {
     (void)inDriver; (void)inClientID;
-    if (inDeviceObjectID != kObjectID_Device) {
-        return kAudioHardwareBadObjectError;
-    }
+    if (inDeviceObjectID != kObjectID_Device) return kAudioHardwareBadObjectError;
 
     bool will_do = (inOperationID == kAudioServerPlugInIOOperationReadInput ||
                     inOperationID == kAudioServerPlugInIOOperationWriteMix);
@@ -1151,27 +1565,104 @@ static OSStatus Saffire_DoIOOperation(AudioServerPlugInDriverRef inDriver,
             memset(dst + got * SAFFIRE6_IN_CHANNELS, 0,
                    (inIOBufferFrameSize - got) * SAFFIRE6_IN_CHANNELS * sizeof(Float32));
         }
-    } else if (inOperationID == kAudioServerPlugInIOOperationWriteMix) {
-        Float32 *src = (Float32 *)ioMainBuffer;
-        float gain = atomic_load_explicit(&g_output_gain_linear, memory_order_acquire);
 
-        if (gain == 1.0f) {
-            saffire_usb_write_output(g_usb_dev, src, inIOBufferFrameSize);
-        } else {
-            /* Apply master gain/mute in small stack chunks (lock-free, no heap alloc) */
-            Float32 tmp[256 * SAFFIRE6_OUT_CHANNELS];
-            uint32_t remaining = inIOBufferFrameSize;
-            uint32_t offset = 0;
-            while (remaining > 0) {
-                uint32_t chunk = (remaining > 256) ? 256 : remaining;
-                uint32_t total_samples = chunk * SAFFIRE6_OUT_CHANNELS;
-                for (uint32_t i = 0; i < total_samples; i++) {
-                    tmp[i] = src[offset * SAFFIRE6_OUT_CHANNELS + i] * gain;
-                }
-                saffire_usb_write_output(g_usb_dev, tmp, chunk);
-                offset += chunk;
-                remaining -= chunk;
+        uint32_t hpf_on  = atomic_load_explicit(&g_input_hpf_en, memory_order_relaxed);
+        uint32_t phase2  = atomic_load_explicit(&g_input_phase2, memory_order_relaxed);
+        uint32_t in_mode = atomic_load_explicit(&g_input_mode, memory_order_relaxed);
+        float    in_gain = atomic_load_explicit(&g_input_gain_lin, memory_order_relaxed);
+
+        float pk0 = 0.0f, pk1 = 0.0f;
+        for (uint32_t i = 0; i < inIOBufferFrameSize; i++) {
+            float l = dst[i * 2 + 0];
+            float r = dst[i * 2 + 1];
+
+            if (hpf_on) {
+                l = process_biquad(&g_hpf[0], l);
+                r = process_biquad(&g_hpf[1], r);
             }
+            if (phase2) {
+                r = -r;
+            }
+            if (in_gain != 1.0f) {
+                l = soft_limit_sample(l * in_gain);
+                r = soft_limit_sample(r * in_gain);
+            }
+
+            if (in_mode == SAFFIRE_IN_MONO_CH1) {
+                r = l;
+            } else if (in_mode == SAFFIRE_IN_MONO_CH2) {
+                l = r;
+            } else if (in_mode == SAFFIRE_IN_SUM_MONO) {
+                float m = 0.5f * (l + r);
+                l = m;
+                r = m;
+            }
+
+            dst[i * 2 + 0] = l;
+            dst[i * 2 + 1] = r;
+
+            float al = fabsf(l), ar = fabsf(r);
+            if (al > pk0) pk0 = al;
+            if (ar > pk1) pk1 = ar;
+        }
+        atomic_update_peak(&g_rt_in_peak[0], pk0);
+        atomic_update_peak(&g_rt_in_peak[1], pk1);
+
+    } else if (inOperationID == kAudioServerPlugInIOOperationWriteMix) {
+        const Float32 *src = (const Float32 *)ioMainBuffer;
+        float    gain     = atomic_load_explicit(&g_output_gain_linear, memory_order_acquire);
+        uint32_t rt_mode  = atomic_load_explicit(&g_routing_mode, memory_order_relaxed);
+        uint32_t lim_on   = atomic_load_explicit(&g_output_lim, memory_order_relaxed);
+
+        Float32 tmp[256 * SAFFIRE6_OUT_CHANNELS];
+        float pk[SAFFIRE6_OUT_CHANNELS] = { 0, 0, 0, 0 };
+
+        uint32_t remaining = inIOBufferFrameSize;
+        uint32_t offset = 0;
+        while (remaining > 0) {
+            uint32_t chunk = (remaining > 256) ? 256 : remaining;
+            for (uint32_t i = 0; i < chunk; i++) {
+                uint32_t sidx = (offset + i) * SAFFIRE6_OUT_CHANNELS;
+                float c0 = src[sidx + 0];
+                float c1 = src[sidx + 1];
+                float c2 = src[sidx + 2];
+                float c3 = src[sidx + 3];
+
+                if (rt_mode == SAFFIRE_OUT_MIRROR_12_34) {
+                    /* Mirror Main 1-2 to Cue/HP 3-4 while still summing any explicit 3-4 audio */
+                    c2 = c0 + c2;
+                    c3 = c1 + c3;
+                } else if (rt_mode == SAFFIRE_OUT_MONO_CHECK) {
+                    float m = 0.5f * (c0 + c1);
+                    c0 = m; c1 = m; c2 = m; c3 = m;
+                }
+
+                c0 *= gain; c1 *= gain; c2 *= gain; c3 *= gain;
+
+                if (lim_on) {
+                    c0 = soft_limit_sample(c0);
+                    c1 = soft_limit_sample(c1);
+                    c2 = soft_limit_sample(c2);
+                    c3 = soft_limit_sample(c3);
+                }
+
+                tmp[i * 4 + 0] = c0;
+                tmp[i * 4 + 1] = c1;
+                tmp[i * 4 + 2] = c2;
+                tmp[i * 4 + 3] = c3;
+
+                float a0 = fabsf(c0), a1 = fabsf(c1), a2 = fabsf(c2), a3 = fabsf(c3);
+                if (a0 > pk[0]) pk[0] = a0;
+                if (a1 > pk[1]) pk[1] = a1;
+                if (a2 > pk[2]) pk[2] = a2;
+                if (a3 > pk[3]) pk[3] = a3;
+            }
+            saffire_usb_write_output(g_usb_dev, tmp, chunk);
+            offset += chunk;
+            remaining -= chunk;
+        }
+        for (int ch = 0; ch < SAFFIRE6_OUT_CHANNELS; ch++) {
+            atomic_update_peak(&g_rt_out_peak[ch], pk[ch]);
         }
     }
 

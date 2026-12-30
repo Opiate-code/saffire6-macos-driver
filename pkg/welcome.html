@@ -10,16 +10,16 @@
 </style>
 </head>
 <body>
-  <h2>Focusrite Saffire 6 USB (1.1) — Driver Core Audio</h2>
-  <p>Este instalador agrega soporte en espacio de usuario (<code>AudioServerPlugIn</code>) para la interfaz <strong>Focusrite Saffire 6 USB (versión USB 1.1, serie "SU" / PID 0x0010)</strong> en macOS 12 o superior (Intel y Apple Silicon).</p>
+  <h2>Focusrite Saffire 6 USB (1.1) — Studio Suite v0.2.0</h2>
+  <p>Instala el driver Core Audio completo + la app de barra de menú <strong>Saffire 6 Control</strong> para macOS 12 o superior (<strong>Intel y Apple Silicon M1–M4</strong>):</p>
   <ul>
-    <li><strong>Salidas:</strong> 4 canales (Main 1-2 y Cue/Audífonos 3-4) a 24 bits.</li>
-    <li><strong>Entradas:</strong> 2 canales (Mic/Line/Inst 1-2) a 24 bits.</li>
-    <li><strong>Frecuencias:</strong> 44.1 kHz y 48 kHz.</li>
-    <li><strong>Seguro:</strong> No instala extensiones de kernel (<em>kexts</em>) ni modifica el firmware de tu interfaz.</li>
+    <li><strong>Audio 24-bit Full-Duplex:</strong> 4 salidas + 2 entradas (44.1 / 48 kHz) con compensación adaptativa de reloj y <strong>Hot-Plug automático</strong>.</li>
+    <li><strong>Puente CoreMIDI nativo:</strong> activa los puertos MIDI DIN 5-pines traseros en Logic, Ableton, GarageBand y más.</li>
+    <li><strong>Ruteo inteligente:</strong> Espejo 1-2 → 3-4 para audífonos, 4 canales independientes (DAW/DJ) y Mono Check.</li>
+    <li><strong>DSP de estudio en tiempo real:</strong> Mic Mono (In 1 → L+R para Zoom/OBS/Discord), filtro Low-Cut 80 Hz, inversión de fase (Ø), ganancia digital (+0..+18 dB) y limitador Soft-Clip.</li>
   </ul>
   <div class="note">
-    Al finalizar la instalación, el servicio de audio de macOS (<code>coreaudiod</code>) se reiniciará automáticamente. No necesitas reiniciar tu Mac.
+    100% espacio de usuario: sin kexts ni cambios en el firmware. Al terminar se reiniciará Core Audio y se abrirá <strong>Saffire 6 Control</strong> en tu barra de menú.
   </div>
 </body>
 </html>

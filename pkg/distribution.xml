@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <installer-gui-script minSpecVersion="2">
-    <title>Focusrite Saffire 6 USB (1.1) — Driver macOS</title>
+    <title>Focusrite Saffire 6 USB (1.1) — Studio Suite v0.2.0</title>
     <welcome file="welcome.html" mime-type="text/html"/>
     <conclusion file="conclusion.html" mime-type="text/html"/>
     <options customize="never" require-scripts="false" hostArchitectures="x86_64,arm64"/>
@@ -12,12 +12,12 @@
     </volume-check>
     <choices-outline>
         <line choice="default">
-            <line choice="com.community.saffire6usb.driver.pkg"/>
+            <line choice="com.community.saffire6usb.suite.pkg"/>
         </line>
     </choices-outline>
     <choice id="default"/>
-    <choice id="com.community.saffire6usb.driver.pkg" visible="false">
-        <pkg-ref id="com.community.saffire6usb.driver.pkg"/>
+    <choice id="com.community.saffire6usb.suite.pkg" visible="false">
+        <pkg-ref id="com.community.saffire6usb.suite.pkg"/>
     </choice>
-    <pkg-ref id="com.community.saffire6usb.driver.pkg" version="0.1.0" onConclusion="none">Saffire6USB-component.pkg</pkg-ref>
+    <pkg-ref id="com.community.saffire6usb.suite.pkg" version="0.2.0" onConclusion="none">Saffire6USB-component.pkg</pkg-ref>
 </installer-gui-script>

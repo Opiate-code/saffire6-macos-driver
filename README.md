@@ -1,19 +1,36 @@
-# Focusrite Saffire 6 USB (1.1) — macOS Driver
+# Focusrite Saffire 6 USB (1.1) — macOS Studio Suite
 
-Driver open-source en espacio de usuario (`AudioServerPlugIn` + `IOKit`) que devuelve la vida a la interfaz **Focusrite Saffire 6 USB 1.1** (`VID 0x1235`, `PID 0x0010`) en versiones modernas de macOS (**macOS 12 Monterey hasta macOS 15+ Sequoia**, **Intel `x86_64` y Apple Silicon `arm64`**).
+Driver open-source en espacio de usuario (`AudioServerPlugIn` + `IOKit`) y panel de control nativo en barra de menú (**Saffire 6 Control**) con **puente CoreMIDI** que transforma la clásica **Focusrite Saffire 6 USB 1.1** (`VID 0x1235`, `PID 0x0010`) en una interfaz moderna de estudio en **macOS 12 Monterey hasta macOS 15+ Sequoia** (**Intel `x86_64` y Apple Silicon `arm64`**).
 
-> *Open-source user-space Core Audio HAL driver (`AudioServerPlugIn` + native `IOKit`) for the discontinued **Focusrite Saffire 6 USB 1.1** (`VID 0x1235`, `PID 0x0010`) on modern macOS (macOS 12+, Universal Binary for Intel & Apple Silicon). No kexts, no firmware flashing, no third-party dependencies.*
+> *Open-source user-space Core Audio HAL driver, native CoreMIDI DIN bridge, and macOS Menu Bar Studio Control app for the discontinued **Focusrite Saffire 6 USB 1.1** (`VID 0x1235`, `PID 0x0010`). Universal Binary (`x86_64` + `arm64`), macOS 12+. Zero kexts, zero firmware flashing, zero external dependencies.*
 
 ---
 
-## Características / Features
+## Qué incluye la Studio Suite (v0.2.0)
 
-- **4 canales de salida** (Main 1–2 + Cue/Audífonos 3–4) en **24-bit** (`S24_3LE`).
-- **2 canales de entrada** (Mic/Line/Inst 1–2) en **24-bit** (`S24_3LE`).
-- **Frecuencias soportadas:** `44.1 kHz` y `48 kHz`.
-- **Controles nativos de macOS:** volumen maestro y silencio (*mute*).
-- **100% espacio de usuario:** sin extensiones de kernel (*kexts*), sin desactivar SIP y sin modificar el firmware del equipo.
-- **Binario Universal:** compilado nativamente para **Intel (`x86_64`)** y **Apple Silicon (`arm64`)**.
+### 1. Driver Core Audio HAL (`Saffire6USB.driver`)
+- **Audio 24-bit Full-Duplex:** 4 salidas (`Main Out 1–2` + `Cue/HP Out 3–4`) y 2 entradas (`Mic/Inst In 1–2`) a **44.1 kHz** y **48 kHz**.
+- **USB Hot-Plug automático:** conecta y desconecta la interfaz en caliente; aparece y desaparece limpiamente en macOS sin colgar `coreaudiod`.
+- **Compensación adaptativa de reloj (*clock drift*):** mantiene el buffer USB centrado en ~20 ms con microajustes inaudibles para sesiones continuas de varias horas sin clics ni *underruns*.
+- **Nombres de canales pro para DAWs:** Logic Pro, Ableton Live, GarageBand, Reaper y Pro Tools muestran etiquetas claras (`Main Out 1 (L)`, `Cue / HP Out 3 (L)`, `Mic / Inst In 1`, etc.).
+- **Motor DSP en tiempo real (*lock-free*, latencia cero) con preferencias persistentes:**
+  - **Ruteo de salidas:**
+    - *Espejo 1–2 → 3–4* (escucha Spotify/YouTube/Zoom en monitores y audífonos A/B sin configurar DAWs).
+    - *4 canales independientes* (ruteo discreto para DJ cueing en Traktor/Rekordbox/djay y mezclas DAW).
+    - *Mono Check* (suma L+R en todas las salidas para revisar fase y compatibilidad mono al instante).
+  - **Modos de entrada (Micrófono / Instrumento):**
+    - *Estéreo* (`In 1 = L, In 2 = R`).
+    - *Mic Mono Canal 1 → L+R* (elimina el clásico problema de *"solo me escuchan por el oído izquierdo"* en Zoom, Discord, Meet y OBS).
+    - *Mic Mono Canal 2 → L+R* y *Suma Mono (In 1 + In 2 → L+R)*.
+  - **Filtro Pasa-Altos 80 Hz (*Low-Cut*):** filtro Butterworth de 2º orden que elimina retumbes de escritorio, aire acondicionado y golpes de micrófono.
+  - **Inversión de fase en Canal 2 (`Ø`):** corrige cancelaciones de fase en grabaciones con dos micrófonos.
+  - **Ganancia digital de entrada (+0 a +18 dB):** empuje limpio ideal para micrófonos dinámicos de baja salida (SM58/SM7B) en llamadas o streaming.
+  - **Limitador de seguridad (*Soft-Clip*):** curva suave `tanh` sobre -1.5 dBFS para evitar distorsión digital dura.
+
+### 2. App de Barra de Menú + Puente CoreMIDI (`Saffire 6 Control.app`)
+- **Puente CoreMIDI nativo (5-pin DIN):** activa los puertos traseros **MIDI IN y MIDI OUT** de la Saffire 6 (`Interface 1`, `EP 0x03` / `EP 0x84`) con soporte *hot-plug* para Logic, Ableton, GarageBand, sintetizadores y controladores MIDI.
+- **Medidores de pico IN/OUT y telemetría USB en vivo** (buffer en ms, drift en ppm, underruns y actividad MIDI).
+- **Control en 1 clic:** dispositivo predeterminado, frecuencia `44.1 / 48 kHz`, todos los modos DSP/ruteo e inicio automático al encender la Mac.
 
 ---
 
@@ -21,7 +38,7 @@ Driver open-source en espacio de usuario (`AudioServerPlugIn` + `IOKit`) que dev
 
 Revisa el número de serie en la parte inferior de tu interfaz:
 
-| Versión | Serie | USB PID | ¿Necesita este driver? |
+| Versión | Serie | USB PID | ¿Necesita esta Suite? |
 | :--- | :--- | :--- | :--- |
 | **Saffire 6 USB 1.1** | Empieza por **`SU`** | `0x0010` | **Sí** (no es *Class Compliant*, perdió soporte oficial tras macOS 10.14) |
 | **Saffire 6 USB 2.0** | Empieza por **`S2`** | Otro | **No** (es *Class Compliant* y funciona de fábrica en macOS) |
@@ -30,43 +47,35 @@ Revisa el número de serie en la parte inferior de tu interfaz:
 
 ## Instalación rápida (desde Releases)
 
-1. Descarga **`Saffire6USB-Driver-0.1.0-macOS-Universal.dmg`** (o `.zip`) desde la sección **Releases** de este repositorio.
-2. Abre el archivo y haz doble clic en **`Saffire6USB-Driver-0.1.0-macOS-Universal.pkg`**.
-   - **Aviso de Gatekeeper:** al ser un driver comunitario sin firma pagada de Apple Developer, macOS puede bloquearlo al primer clic. Haz **clic derecho → Abrir** (o en macOS 15 Sequoia ve a **Ajustes del Sistema → Privacidad y Seguridad → Abrir de todos modos**).
-3. Sigue los pasos del instalador. El servicio `coreaudiod` se reiniciará automáticamente (no necesitas reiniciar tu Mac).
-4. Abre **Ajustes del Sistema → Sonido** (o **Configuración de Audio MIDI**) y selecciona **Focusrite Saffire 6 USB**.
-5. En la interfaz física, gira la perilla **Mixer** hacia **Playback**.
+1. Descarga **`Saffire6USB-StudioSuite-0.2.0-macOS-Universal.dmg`** (o `.zip`) desde [Releases](https://github.com/Opiate-code/saffire6-macos-driver/releases).
+2. Abre el archivo y haz **clic derecho → Abrir** sobre **`Saffire6USB-StudioSuite-0.2.0-macOS-Universal.pkg`**.
+   - **Gatekeeper (macOS 15 Sequoia):** si el aviso no muestra el botón *Abrir*, ve a **Ajustes del Sistema → Privacidad y Seguridad → Abrir de todos modos**.
+3. Al finalizar, el servicio de audio se reiniciará automáticamente y verás el ícono **`S6 ●`** en tu barra de menú superior.
+4. Haz clic en **`S6 ● → Usar como dispositivo predeterminado`** y gira la perilla física **Mixer** hacia **Playback**.
 
 ### Desinstalación
-Haz doble clic en **`Desinstalar-Saffire6USB.command`** incluido en el `.dmg`/`.zip`, o corre en Terminal:
-```bash
-sudo rm -rf /Library/Audio/Plug-Ins/HAL/Saffire6USB.driver
-sudo killall -9 coreaudiod
-```
+Ejecuta **`Desinstalar-Saffire6USB.command`** incluido en el `.dmg`/`.zip`, o corre `make uninstall`.
 
 ---
 
 ## Compilar desde el código fuente
 
-Requisitos: **Xcode Command Line Tools** (`xcode-select --install`). No requiere Homebrew ni `libusb`.
+Requisitos: **Xcode Command Line Tools** (`xcode-select --install`). Sin Homebrew ni librerías externas.
 
 ```bash
-# Compilar herramienta de diagnóstico y driver Universal (x86_64 + arm64)
-make
+# Compilar driver HAL, Saffire 6 Control.app (con CoreMIDI) y herramienta CLI (Universal x86_64 + arm64)
+make all
 
-# 1. Verificar detección y descriptores USB del hardware
+# Probar descriptores Audio (Interface 0) y MIDI (Interface 1)
 ./build/saffire6_test probe
 
-# 2. Probar audio directo (tono 440 Hz durante 5 segundos + medidor de entradas)
+# Probar tono 440 Hz durante 5 segundos
 ./build/saffire6_test tone 48000 5
 
-# 3. Probar monitoreo directo (Entradas 1-2 -> Salidas 1-4)
-./build/saffire6_test loopback 48000
-
-# 4. Instalar driver en Core Audio
+# Instalar driver + Saffire 6 Control.app en este Mac
 make install
 
-# 5. Generar instaladores distribuibles (.pkg, .dmg, .zip) en dist/
+# Generar instaladores distribuibles (.pkg, .dmg, .zip) en dist/
 make pkg
 ```
 
@@ -74,24 +83,11 @@ make pkg
 
 ## Diagnóstico y logs
 
-Si el dispositivo no aparece o no reproduce audio, revisa los logs en vivo:
-```bash
-/usr/bin/log stream --info --debug --predicate 'subsystem == "com.community.saffire6usb"'
-```
-O consulta los últimos 5 minutos:
 ```bash
 /usr/bin/log show --last 5m --info --predicate 'subsystem == "com.community.saffire6usb" OR (process == "coreaudiod" AND eventMessage CONTAINS[c] "saffire")' --style compact
 ```
 
-**Nota para Apple Silicon (M1–M4):** algunos hubs USB-C multi-puerto presentan problemas con dispositivos USB 1.1; se recomienda conectar la interfaz con un cable directo **USB-B a USB-C** o un adaptador simple **USB-A a USB-C**.
-
----
-
-## Arquitectura técnica
-
-- [`src/saffire_usb.c`](src/saffire_usb.c): motor USB isócrono nativo sobre `IOKit.framework` (`IOUSBDeviceInterface320` / `IOUSBInterfaceInterface300`), activando Interface 0 Alt 1, enviando `SET_CUR` (`bmRequestType=0x22`, `bRequest=0x01`, `wValue=0x0100`) a `EP 0x01` / `EP 0x82` con espera de enganche PLL (300 ms), y transfiriendo paquetes isócronos de 1 ms en un hilo dedicado con `CFRunLoop`.
-- [`src/ring_buffer.h`](src/ring_buffer.h): buffer circular SPSC *lock-free* (C11 `<stdatomic.h>`) entre el hilo USB y el hilo de tiempo real de Core Audio.
-- [`src/saffire_hal_plugin.c`](src/saffire_hal_plugin.c): implementación de `AudioServerPlugInDriverInterface` con cálculo de timestamps vía `mach_timebase_info()` (compatible con Intel y el reloj de 24 MHz de Apple Silicon).
+**Consejo para Apple Silicon (M1–M4):** algunos hubs USB-C multi-puerto son inestables con audio USB 1.1; usa preferentemente un cable directo **USB-B a USB-C** o un adaptador simple **USB-A a USB-C**.
 
 ---
 

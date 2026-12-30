@@ -2,16 +2,29 @@
 set -e
 
 DRIVER_PATH="/Library/Audio/Plug-Ins/HAL/Saffire6USB.driver"
+APP_PATH="/Applications/Saffire 6 Control.app"
 
 if [ -d "$DRIVER_PATH" ]; then
     chown -R root:wheel "$DRIVER_PATH"
     chmod -R 755 "$DRIVER_PATH"
     chmod 644 "$DRIVER_PATH/Contents/Info.plist"
-    # Remove quarantine attribute if present so coreaudiod loads it cleanly
     xattr -dr com.apple.quarantine "$DRIVER_PATH" 2>/dev/null || true
+fi
+
+if [ -d "$APP_PATH" ]; then
+    chmod -R 755 "$APP_PATH"
+    chmod 644 "$APP_PATH/Contents/Info.plist"
+    xattr -dr com.apple.quarantine "$APP_PATH" 2>/dev/null || true
 fi
 
 # Restart Core Audio daemon so the device appears immediately without rebooting
 /bin/launchctl kickstart -kp system/com.apple.audio.coreaudiod 2>/dev/null || /usr/bin/killall -9 coreaudiod 2>/dev/null || true
+
+# Launch Saffire 6 Control menu bar app for the currently logged-in user
+CONSOLE_USER="$(stat -f%Su /dev/console 2>/dev/null || true)"
+if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ -d "$APP_PATH" ]; then
+    pkill -x Saffire6Control 2>/dev/null || true
+    su - "$CONSOLE_USER" -c "open '$APP_PATH'" >/dev/null 2>&1 || true
+fi
 
 exit 0
