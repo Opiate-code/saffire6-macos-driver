@@ -1,0 +1,24 @@
+Focusrite Saffire 6 USB (1.1) — Driver para macOS (Universal: Intel + Apple Silicon)
+====================================================================================
+
+Compatibilidad:
+- Interfaz: Focusrite Saffire 6 USB versión USB 1.1 (números de serie que empiezan por "SU", VID 0x1235 / PID 0x0010).
+- Sistema: macOS 12 Monterey, 13 Ventura, 14 Sonoma, 15 Sequoia o superior (Intel x86_64 y Apple Silicon M1/M2/M3/M4).
+- Audio: 4 salidas + 2 entradas en 24-bit, 44.1 kHz y 48 kHz. Sin kexts ni cambios de firmware.
+
+Cómo instalar:
+1. Haz doble clic en "Saffire6USB-Driver-0.1.0-macOS-Universal.pkg".
+   - NOTA IMPORTANTE DE SEGURIDAD (Gatekeeper):
+     Como este es un driver comunitario sin firma pagada de Apple Developer, macOS puede mostrar
+     un aviso diciendo que "no puede verificar el desarrollador".
+     Para abrirlo:
+       * Haz CLIC DERECHO (o Control + clic) sobre el archivo .pkg y elige "Abrir" -> "Abrir".
+       * En macOS 15 Sequoia, si el botón "Abrir" no aparece, ve a:
+         Ajustes del Sistema -> Privacidad y Seguridad -> desplázate abajo y haz clic en "Abrir de todos modos".
+2. Sigue los pasos del instalador (te pedirá tu contraseña de macOS).
+3. Al finalizar, abre Ajustes del Sistema -> Sonido (o Configuración de Audio MIDI)
+   y selecciona "Focusrite Saffire 6 USB".
+4. En la interfaz física, asegúrate de que la perilla "Mixer" esté girada hacia "Playback".
+
+Cómo desinstalar:
+- Haz doble clic en "Desinstalar-Saffire6USB.command" (o clic derecho -> Abrir).

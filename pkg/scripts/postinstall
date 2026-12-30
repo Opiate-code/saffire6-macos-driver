@@ -1,0 +1,17 @@
+#!/bin/bash
+set -e
+
+DRIVER_PATH="/Library/Audio/Plug-Ins/HAL/Saffire6USB.driver"
+
+if [ -d "$DRIVER_PATH" ]; then
+    chown -R root:wheel "$DRIVER_PATH"
+    chmod -R 755 "$DRIVER_PATH"
+    chmod 644 "$DRIVER_PATH/Contents/Info.plist"
+    # Remove quarantine attribute if present so coreaudiod loads it cleanly
+    xattr -dr com.apple.quarantine "$DRIVER_PATH" 2>/dev/null || true
+fi
+
+# Restart Core Audio daemon so the device appears immediately without rebooting
+/bin/launchctl kickstart -kp system/com.apple.audio.coreaudiod 2>/dev/null || /usr/bin/killall -9 coreaudiod 2>/dev/null || true
+
+exit 0

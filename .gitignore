@@ -1,0 +1,9 @@
+# Build & release artifacts (upload dist/* to GitHub Releases instead)
+build/
+dist/
+
+# macOS clutter
+.DS_Store
+._*
+*.swp
+*.swo
